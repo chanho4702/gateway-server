@@ -1,3 +1,16 @@
+<div align="center">
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/chanho4702/chanho4702/main/assets/brand/workbase-wordmark-dark.svg"><img src="https://raw.githubusercontent.com/chanho4702/chanho4702/main/assets/brand/workbase-wordmark-light.svg" alt="WorkBase" height="56"></picture>
+
+**플랫폼 코어 — 모든 트래픽의 단일 진입점**
+
+<a href="https://github.com/chanho4702"><img src="https://img.shields.io/badge/part_of-Work-8FAEFF?style=flat-square&labelColor=121826" alt="part of Work"></a>
+<img src="https://img.shields.io/badge/WorkBase-gateway-4F63D8?style=flat-square&labelColor=121826" alt="WorkBase gateway">
+
+</div>
+
+---
+
 # gateway-server
 
 [![CI](https://github.com/chanho4702/gateway-server/actions/workflows/ci.yml/badge.svg)](https://github.com/chanho4702/gateway-server/actions/workflows/ci.yml)
