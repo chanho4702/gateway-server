@@ -129,6 +129,33 @@ class WikiRateLimitRouteTest {
         as("bob").get().uri("/api/wiki/spaces").exchange().expectStatus().isOk();
     }
 
+    /** 교차 오리진 프론트가 Retry-After를 읽을 수 있어야 한다 — 비단순 헤더라 CORS 노출 목록에 있어야 보인다(Codex P2). */
+    @Test
+    void deniedRequestExposesRetryAfterToAllowedOrigin() {
+        as("blocked").get().uri("/api/wiki/spaces").header("Origin", "http://localhost:5173").exchange()
+                .expectStatus().isEqualTo(429)
+                .expectHeader().valueEquals("Access-Control-Allow-Origin", "http://localhost:5173")
+                .expectHeader().value("Access-Control-Expose-Headers",
+                        v -> assertThat(v).contains("Retry-After"));
+    }
+
+    /**
+     * lite 모드의 search 라우트(StripPrefix=2 → wiki-backend)로 위키 API를 우회하지 못한다(Codex P1) —
+     * /api/search/api/wiki/** 는 어느 라우트에도 안 맞아 404, 다운스트림에 닿지 않는다. 검색 계약 경로는 그대로 닿는다.
+     */
+    @Test
+    void searchRouteCannotBeUsedToBypassWikiLimits() {
+        as("alice").get().uri("/api/search/api/wiki/pages/7/export.pdf").exchange().expectStatus().isNotFound();
+        as("alice").get().uri("/api/search/api/wiki/spaces").exchange().expectStatus().isNotFound();
+        assertThat(downstreamHits).hasValue(0);
+
+        // 검색 계약 경로는 search 라우트에 맞는다(404가 아님). 테스트에서 search 대상은 스텁이 아니라 503(fallback)일 수 있다.
+        as("alice").post().uri("/api/search/graphql").bodyValue("{}").exchange()
+                .expectStatus().value(status -> assertThat(status).isNotEqualTo(404));
+        as("alice").get().uri("/api/search/admin/reindex/status").exchange()
+                .expectStatus().value(status -> assertThat(status).isNotEqualTo(404));
+    }
+
     /** 공동 편집 bootstrap(1회 ticket, JWT 없음)은 제한을 타지 않는다 — ticket 발급(wiki 라우트)이 이미 제한 대상이다. */
     @Test
     void collaborationBootstrapIsNotRateLimited() {
