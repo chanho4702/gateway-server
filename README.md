@@ -51,7 +51,7 @@
   - **경로 정책은 board-service SecurityConfig와 동기 유지할 것.** `/fallback/**`을 열어 두지 않으면 서킷브레이커가 forward한 내부 요청이 401로 죽는다.
 - **개인 API 토큰(PAT) 교환 — 보안 체인 앞** — 외부 클라이언트(스크립트·CI)가 `Authorization: Bearer chanho_pat_…` 로 기존 API를 부르면, `PatExchangeWebFilter`가 auth-server에서 플랫폼 JWT를 받아 헤더를 갈아끼운다. 다운스트림 서비스는 한 줄도 바뀌지 않는다 — 지금처럼 JWT만 본다(아래 전용 섹션).
 - **X-Forwarded 프록시 처리(trusted-proxies)** — nginx 통합배포처럼 게이트웨이 앞에 리버스 프록시를 두면, SCG 4.1+ 보안 기본값은 신뢰하지 않는 `X-Forwarded-*` 헤더를 제거한다. 그러면 nginx가 붙인 `X-Forwarded-Host`(localhost)가 auth-server에 도달하지 못해 OIDC `redirect_uri`가 eureka IP(:9000)로 구성되고 Keycloak이 거부한다. `trusted-proxies` 정규식으로 프록시 주소를 신뢰해 이 문제를 해결한다 — 범위는 프로필별(base 루프백 · dev 사설대역 · docker 도커 브리지 풀/`GATEWAY_TRUSTED_PROXIES`, 아래 전용 섹션 참고).
-- **Rate limiting** — IP 기준. 인증 경로(`/api/auth/**` 5 req/s burst 10, `/oauth2/**`·`/login/**` 10/20)와 **검색 경로(`/api/search/**` 5/15)**. Redis 백엔드, **Redis 부재 시 fail-open**(요청 통과)이라 dev에서 Redis 없이도 동작 — 단 이때 해당 경로 요청마다 `Error calling rate limiter lua` ERROR 로그가 남는 것은 정상. **IP 키는 nginx 1홉 뒤의 실 클라이언트 IP**다 — `RateLimitConfig`가 `XForwardedRemoteAddressResolver.maxTrustedIndex(1)`로 `X-Forwarded-For`의 맨 오른쪽(nginx가 붙인 값)만 채택한다. `getRemoteAddress()`를 그대로 쓰면 nginx/도커 NAT IP 하나로 고정돼 전 클라이언트가 단일 버킷을 공유한다(정상 사용자 상호 차단 + 공격자 격리 불가). 신뢰 홉이 1개라 클라이언트가 XFF를 위조해도 무력하다.
+- **Rate limiting** — IP 기준. 인증 경로(`/api/auth/**` 5 req/s burst 10, `/oauth2/**`·`/login/**` 10/20)와 **검색 경로(`/api/search/**` 5/15)**. **위키(`/api/wiki/**`)는 사용자 기준**(아래 "위키 rate limit"). Redis 백엔드, **Redis 부재 시 fail-open**(요청 통과)이라 dev에서 Redis 없이도 동작 — 단 이때 해당 경로 요청마다 `Error calling rate limiter lua` ERROR 로그가 남는 것은 정상. **IP 키는 nginx 1홉 뒤의 실 클라이언트 IP**다 — `RateLimitConfig`가 `XForwardedRemoteAddressResolver.maxTrustedIndex(1)`로 `X-Forwarded-For`의 맨 오른쪽(nginx가 붙인 값)만 채택한다. `getRemoteAddress()`를 그대로 쓰면 nginx/도커 NAT IP 하나로 고정돼 전 클라이언트가 단일 버킷을 공유한다(정상 사용자 상호 차단 + 공격자 격리 불가). 신뢰 홉이 1개라 클라이언트가 XFF를 위조해도 무력하다.
 - **회복탄력성** — 전역 connect 3s/response 10s 타임아웃, 장시간 경로(PDF 내보내기·첨부 업로드/확정·ALM 이슈 가져오기)는 전용 라우트 `wiki-long`/`alm-long`에서 60s. **제품 라우트 전부**(board·org·wiki·alm·agent·migration·search)에 CircuitBreaker(+멱등 GET 한정 Retry 2회, 연결 실패=`IOException`만; search는 Retry 없음) → 불능(연결 실패·응답 타임아웃·회로 열림) 시 `/fallback/<서비스>` 503 `{"error": 한국어 문구}` — board만 기존 코드 `board_unavailable`. 다운스트림이 직접 낸 5xx 본문은 그대로 통과하고 상태코드 재시도는 하지 않는다. TimeLimiter는 board만 11s, 나머지 제품 CB는 꺼서(`disable-time-limiter-map`) 큰 다운로드·느린 정상 응답을 자르지 않는다.
 - **요청 로깅 / traceId** — `WebFilter`(order -102, 보안 체인·PAT 필터보다 앞)가 매 요청의 `X-Request-Id`를 보장(없거나 형식 불량이면 UUID 재발급)하고 다운스트림으로 전파·**응답 헤더로 반환**한 뒤 진입·완료 두 줄을 로깅한다. 401/403·PAT 거부·`/api/platform/**`·fallback 응답도 남는다.
 - **경로 불변(No StripPrefix) — 단 `search` 라우트는 예외** — 원칙은 "클라이언트가 보낸 경로 = 서비스가 받는 경로"다. 서비스 입장에서 게이트웨이 유무에 따라 경로가 달라지지 않는다. **search-service만 `StripPrefix=2`로 접두사를 뗀다** — GraphQL은 단일 URL(`/graphql`)이라 서비스 쪽에 `/api/search` 접두사를 붙일 자리가 없고, 관리 REST도 그에 맞춰 `/admin/reindex`로 통일했기 때문이다(아래 라우팅 표).
@@ -123,7 +123,8 @@ Compose는 `EUREKA_URI`와 `ORG_SERVICE_URI`/`WIKI_SERVICE_URI`/`ALM_SERVICE_URI
 | 라우트 id | 경로 패턴 | → 대상 (기본값 / docker env) | 필터 / 비고 |
 |---|---|---|---|
 | `board` | `/api/board/**` | `lb://board-service` (docker도 유레카) | CircuitBreaker(→`/fallback/board`) + GET 한정 Retry 2회 |
-| `wiki-long` · `alm-long` | `/api/wiki/pages/*/export.pdf`·`/api/wiki/pages/*/attachments[/confirm]` · `/api/alm/issues/*/attachments`·`/api/alm/projects/*/issues/import` | `wiki`·`alm`과 같은 대상 | 응답 타임아웃 60s(`metadata.response-timeout`) + 같은 CB/Retry. 일반 라우트보다 먼저 선언 |
+| `wiki-export` | `/api/wiki/pages/*/export.pdf`·`export.docx`·`/api/wiki/spaces/*/import/markdown` | `wiki`와 같은 대상 | 응답 타임아웃 60s + 같은 CB/Retry + **사용자 키 RateLimiter 1/60, 요청당 6토큰**(연달아 10건, 이후 6초에 1건). `wiki-long`보다 먼저 선언 |
+| `wiki-long` · `alm-long` | `/api/wiki/pages/*/attachments[/confirm]` · `/api/alm/issues/*/attachments`·`/api/alm/projects/*/issues/import` | `wiki`·`alm`과 같은 대상 | 응답 타임아웃 60s(`metadata.response-timeout`) + 같은 CB/Retry. 일반 라우트보다 먼저 선언. `wiki-long`만 사용자 키 RateLimiter 10/100 |
 | `auth-oauth2` | `/oauth2/**` | `lb://auth-server` / `AUTH_SERVER_URI` | OIDC 로그인 시작·콜백. RateLimiter 10/20 |
 | `auth-login` | `/login/**` | `lb://auth-server` / `AUTH_SERVER_URI` | OIDC 리다이렉트 흐름. RateLimiter 10/20 |
 | `auth-api` | `/api/auth/**` | `lb://auth-server` / `AUTH_SERVER_URI` | refresh · logout. RateLimiter 5/10 |
@@ -131,10 +132,24 @@ Compose는 `EUREKA_URI`와 `ORG_SERVICE_URI`/`WIKI_SERVICE_URI`/`ALM_SERVICE_URI
 | `auth-me` | `/api/me` | `lb://auth-server` / `AUTH_SERVER_URI` | 자체 JWT 기반 사용자 정보. RateLimiter 없음(의도 — Security가 무토큰/위조를 이미 401 차단, 브루트포스 표면 아님) |
 | `org` | `/api/org/**` | `lb://org-service` / **docker: `ORG_SERVICE_URI`** | 조직·팀·RBAC. 경로 불변. CB(→`/fallback/org`)+GET Retry |
 | `wiki-collaboration` | `/api/wiki/collaboration[/**]` | `ws://localhost:19150` / **docker: `COLLABORATION_SERVICE_URI`** | 1회 ticket 인증 Hocuspocus WebSocket. wiki보다 우선 |
-| `wiki` | `/api/wiki/**` | `lb://wiki-backend` (**docker도 유레카** — 노드 N개 분산, `WIKI_SERVICE_URI`는 탈출구) | 스페이스·페이지·첨부. 경로 불변. CB(→`/fallback/wiki`)+GET Retry |
+| `wiki` | `/api/wiki/**` | `lb://wiki-backend` (**docker도 유레카** — 노드 N개 분산, `WIKI_SERVICE_URI`는 탈출구) | 스페이스·페이지·첨부. 경로 불변. 사용자 키 RateLimiter 30/300 + CB(→`/fallback/wiki`)+GET Retry |
 | `alm` | `/api/alm/**` | `lb://alm-backend` / **docker: `ALM_SERVICE_URI`** | 프로젝트·이슈. 경로 불변. CB(→`/fallback/alm`)+GET Retry |
 | `agent` | `/api/agent/**` | `lb://agent-service` / **docker: `AGENT_SERVICE_URI`** | 에이전트 REST·MCP. 경로 불변. `/api/agent/mcp/**`만 게이트웨이 permitAll(서비스가 자체 인증). CB(→`/fallback/agent`)+GET Retry. 사무실 SSE(`agent-office-stream`)는 CB 없음 |
 | `search` | `/api/search/**` | **`SEARCH_MODE`가 정한다** — `lite`(기본) → `lb://wiki-backend` / `opensearch`·`external` → `http://search-service:9140` | **`StripPrefix=2`** + CB(→`/fallback/search`) + RateLimiter 5/15. 아래 "설치 옵션 — 검색" 참조 |
+
+### 위키 rate limit (WIKI-4)
+
+`wiki-export` · `wiki-long` · `wiki` 세 라우트에 **`JsonRequestRateLimiter`** 를 첫 필터로 건다. `RequestRateLimiter`와 같은 `RedisRateLimiter` 토큰 버킷·같은 `redis-rate-limiter.*` 인자인데, 거부만 **429 `{"error":"요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."}` + `Retry-After`(초)** 로 낸다(기본 필터는 본문 없는 429라 위키 화면이 "알 수 없는 오류"가 된다). 첫 필터라 거부가 CB 실패로 세이거나 Retry로 되풀이되지 않는다. Redis 부재 시 fail-open은 다른 라우트와 같다.
+
+**키는 `userKeyResolver`** — Security 뒤라 principal은 검증된 JWT다. 세션은 `user:<sub>`, PAT로 교환된 JWT(`provider=PAT`)는 `pat:<sub>`(같은 사람의 스크립트가 한도를 다 써도 그 사람 화면은 안 막힌다), principal이 없으면 `ip:<XFF 실 IP>`(`ipKeyResolver`와 같은 1홉 규칙). 사무실 NAT 뒤 여러 사람이 한 버킷을 나누지 않는다. 버킷은 라우트 id별로 갈린다.
+
+| 라우트 | 기본 replenish/burst/토큰 | env | 근거 |
+|---|---|---|---|
+| `wiki` | 30/s · 300 · 1 | `WIKI_RATE` · `WIKI_BURST` | 페이지 하나에 본문·트리·댓글·라벨 등 십수 건 + 본문 이미지마다 `/attachments/{id}/inline`(이관 문서는 100장+), 트리 "모두 펼치기"는 노드마다 1건. 자동 저장·알림 폴링(60s)·공동 편집 티켓은 한참 아래 |
+| `wiki-long` | 10/s · 100 · 1 | `WIKI_LONG_RATE` · `WIKI_LONG_BURST` | 같은 경로 GET이 페이지 열 때마다 부르는 첨부 목록 + 파일당 업로드 POST(+confirm) — 여러 파일 끌어놓기가 순간 수십 건 |
+| `wiki-export` | 1/s · 60 · 6 | `WIKI_EXPORT_RATE` · `WIKI_EXPORT_BURST` · `WIKI_EXPORT_TOKENS` | PDF/DOCX 렌더링·Markdown 가져오기는 요청 하나가 CPU·메모리를 크게 쓴다 — 연달아 10건, 이후 분당 10건 |
+
+**제한하지 않는 것:** 공동 편집 `wiki-collaboration`(WebSocket)·`wiki-collaboration-bootstrap` — 둘 다 `wiki` 라우트(제한 대상)에서 받은 1회 ticket으로만 열리므로 티켓 발급이 연결 단위 제한이다. 공개 문서 `/api/docs/**`는 nginx가 docs-backend로 직접 보내 게이트웨이를 안 탄다. 내부 import `/internal/wiki/import/**`는 라우팅하지 않는다(migration-service → wiki 내부망 직결).
 
 ### `search` 라우트의 StripPrefix=2 (No StripPrefix 원칙의 유일한 예외)
 
@@ -344,7 +359,7 @@ $env:JAVA_HOME = 'C:\Program Files\Java\jdk-24'
 
 | 테스트 | 개수 | 검증 내용 |
 |---|---|---|
-| `RouteConfigTest` | 7 | 라우트 id 13개 등록(`agent` 포함) + 기본 uri가 `lb://`(제품 4서비스 포함) + 인증 라우트의 RequestRateLimiter + **`search`만 `StripPrefix parts = 2`이고 org/wiki/alm에는 없음** + search 라우트의 rate limiter |
+| `RouteConfigTest` | 14 | 라우트 id 13개 등록(`agent` 포함) + 기본 uri가 `lb://`(제품 4서비스 포함) + 인증 라우트의 RequestRateLimiter + **`search`만 `StripPrefix parts = 2`이고 org/wiki/alm에는 없음** + search 라우트의 rate limiter + 위키 세 라우트의 첫 필터 `JsonRequestRateLimiter`·`wiki-export` 선행·기본 한도 바인딩 + 공동 편집 라우트 제한 없음 |
 | `CorsTest` | 1 | `:5173` 오리진의 프리플라이트(OPTIONS)가 200 + `Access-Control-Allow-Origin` 응답 |
 | `SecurityConfigTest` | 8 | 보호 경로 무토큰/위조 토큰 401(+401에도 CORS 헤더), 공개 경로는 보안 통과, **`/api/search/graphql`·`/api/search/admin/reindex[/{id}]` 무토큰 401**, `/api/agent/**` 무토큰 401 · `/api/agent/mcp/**`는 보안 통과 |
 | `AudienceValidatorTest` | 3 | aud 클레임 일치/불일치 검증 |
@@ -352,6 +367,9 @@ $env:JAVA_HOME = 'C:\Program Files\Java\jdk-24'
 | `SlowBoardDownstreamTest` | 1 | 느린 다운스트림에서 타임아웃/CB 동작 |
 | `HttpClientTimeoutTest` | 1 | 전역 connect/response 타임아웃 바인딩 |
 | `IpKeyResolverTest` | 4 | rate limit 키 = nginx 뒤 XFF 실 클라이언트 IP (없으면 "unknown") |
+| `UserKeyResolverTest` | 5 | 위키 rate limit 키 — 세션 `user:<sub>`, PAT `pat:<sub>`, 같은 NAT 뒤 다른 사용자는 다른 키, principal·sub 없으면 `ip:<XFF 실 IP>` |
+| `JsonRequestRateLimiterGatewayFilterFactoryTest` | 3 | 거부 = 429 `{"error": 한국어}` + `Retry-After` + `X-RateLimit-*`, 허용은 통과, Retry-After 계산 |
+| `WikiRateLimitRouteTest` | 5 | 실제 체인 — Security 뒤 principal이 키(`user:alice`), 경로별 버킷(`wiki`·`wiki-long`·`wiki-export`), 거부는 다운스트림 미도달 429, 한 사용자 거부가 다른 사용자를 막지 않음, 공동 편집 bootstrap은 제한 없음 |
 | `PatExchangeWebFilterTest` | 16 | MockWebServer로 auth-server를 세우고 필터 단독 검증 — PAT→다운스트림이 보는 `Bearer <jwt>`, 캐시 히트 시 auth-server 미호출, JWT 만료 30초 가드, 401 부정 캐시 10s, 5xx/403/타임아웃 → 503(불능 캐시 2s, 2초 뒤 재시도가 auth-server를 다시 호출), 비밀 미설정 시 호출 없이 401, JWT·무헤더·Basic·agent-service PAT(`agp_…`) 무변경 |
 | `PatExchangeFilterOrderTest` | 2 | 실제 컨텍스트의 `List<WebFilter>`에서 PAT 필터가 `WebFilterChainProxy`보다 앞 + PAT 요청이 Security가 아닌 필터에게 거부됨(본문 `invalid_token`) |
 | `RequestLoggingFilterTest` | 4 | `X-Request-Id` 생성/보존/형식 검증 후 재발급 + 헤더 1개 유지 |

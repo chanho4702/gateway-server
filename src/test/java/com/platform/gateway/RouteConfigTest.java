@@ -2,6 +2,7 @@ package com.platform.gateway;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cloud.gateway.route.RouteLocator;
 
@@ -14,6 +15,9 @@ class RouteConfigTest {
 
     @Autowired
     RouteLocator routeLocator;
+
+    @Autowired
+    RedisRateLimiter redisRateLimiter;
 
     @Test
     void allExpectedRoutesAreConfigured() {
@@ -158,7 +162,7 @@ class RouteConfigTest {
         List<org.springframework.cloud.gateway.route.Route> routes =
                 routeLocator.getRoutes().collectList().block();
         List<String> ids = routes.stream().map(r -> r.getId()).toList();
-        for (String[] pair : new String[][]{{"wiki-long", "wiki"}, {"alm-long", "alm"}}) {
+        for (String[] pair : new String[][]{{"wiki-export", "wiki"}, {"wiki-long", "wiki"}, {"alm-long", "alm"}}) {
             var longRoute = routes.get(ids.indexOf(pair[0]));
             var product = routes.get(ids.indexOf(pair[1]));
             assertThat(ids.indexOf(pair[0])).as(pair[0] + "가 " + pair[1] + "보다 먼저").isLessThan(ids.indexOf(pair[1]));
@@ -172,9 +176,57 @@ class RouteConfigTest {
     void productRoutesHaveCircuitBreaker() {
         List<org.springframework.cloud.gateway.route.Route> routes =
                 routeLocator.getRoutes().collectList().block();
-        for (String id : List.of("board", "org", "wiki", "wiki-long", "alm", "alm-long", "agent", "agent-office-stream", "migration", "search")) {
+        for (String id : List.of("board", "org", "wiki", "wiki-export", "wiki-long", "alm", "alm-long", "agent", "agent-office-stream", "migration", "search")) {
             var route = routes.stream().filter(r -> r.getId().equals(id)).findFirst().orElseThrow();
             assertThat(route.getFilters().toString()).as("route %s에 CircuitBreaker", id).contains("CircuitBreaker");
+        }
+    }
+
+    /**
+     * 위키 세 라우트(WIKI-4)는 사용자 키 rate limit이 <b>첫 필터</b>다 — 거부가 CB 실패로 세이거나 Retry로 되풀이되지 않게.
+     * 내보내기·가져오기(wiki-export)는 첨부(wiki-long)·일반(wiki)보다 먼저 매칭돼야 낮은 한도가 먹는다.
+     */
+    @Test
+    void wikiRoutesAreUserRateLimitedFirstAndExportPrecedes() {
+        var routes = routeLocator.getRoutes().collectList().block();
+        List<String> ids = routes.stream().map(r -> r.getId()).toList();
+        assertThat(ids.indexOf("wiki-export")).isLessThan(ids.indexOf("wiki-long"));
+        assertThat(ids.indexOf("wiki-long")).isLessThan(ids.indexOf("wiki"));
+        for (String id : List.of("wiki", "wiki-long", "wiki-export")) {
+            var route = routes.get(ids.indexOf(id));
+            assertThat(route.getFilters().get(0).toString()).as("route %s 첫 필터", id)
+                    .contains("JsonRequestRateLimiter");
+        }
+        var export = routes.get(ids.indexOf("wiki-export"));
+        assertThat(export.getPredicate().toString())
+                .contains("/api/wiki/pages/*/export.pdf", "/api/wiki/pages/*/export.docx",
+                        "/api/wiki/spaces/*/import/markdown")
+                .doesNotContain("attachments");
+    }
+
+    /** 공동 편집 WebSocket·bootstrap은 제한하지 않는다 — 연결은 wiki 라우트에서 받은 1회 ticket으로만 열린다. */
+    @Test
+    void collaborationRoutesAreNotRateLimited() {
+        var routes = routeLocator.getRoutes().collectList().block();
+        for (String id : List.of("wiki-collaboration", "wiki-collaboration-bootstrap")) {
+            var route = routes.stream().filter(r -> r.getId().equals(id)).findFirst().orElseThrow();
+            assertThat(route.getFilters().toString()).as("route %s", id).doesNotContain("RateLimiter");
+        }
+    }
+
+    /** 위키 한도 기본값 — 일반은 넉넉하게, 내보내기는 6토큰씩(연달아 10건, 이후 6초에 1건). */
+    @Test
+    void wikiRateLimitDefaultsAreBound() {
+        routeLocator.getRoutes().collectList().block(); // 라우트 생성 시 FilterArgsEvent로 바인딩된다
+        record Expect(String id, int rate, long burst, int tokens) {}
+        for (Expect e : List.of(new Expect("wiki", 30, 300, 1),
+                new Expect("wiki-long", 10, 100, 1),
+                new Expect("wiki-export", 1, 60, 6))) {
+            RedisRateLimiter.Config config = redisRateLimiter.getConfig().get(e.id());
+            assertThat(config).as("route %s 설정", e.id()).isNotNull();
+            assertThat(config.getReplenishRate()).as("%s replenishRate", e.id()).isEqualTo(e.rate());
+            assertThat(config.getBurstCapacity()).as("%s burstCapacity", e.id()).isEqualTo(e.burst());
+            assertThat(config.getRequestedTokens()).as("%s requestedTokens", e.id()).isEqualTo(e.tokens());
         }
     }
 }
