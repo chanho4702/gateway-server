@@ -136,7 +136,7 @@ class WikiRateLimitRouteTest {
                 .expectStatus().isEqualTo(429)
                 .expectHeader().valueEquals("Access-Control-Allow-Origin", "http://localhost:5173")
                 .expectHeader().value("Access-Control-Expose-Headers",
-                        v -> assertThat(v).contains("Retry-After"));
+                        v -> assertThat(v).contains("Retry-After", "X-Next-Cursor", "X-Truncated"));
     }
 
     /**
